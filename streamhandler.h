@@ -88,6 +88,11 @@ private:
 
     std::string currentUrl;
 
+    // live DASH: ffmpeg gets the manifest from livedash
+    std::string liveDashUrl;
+    std::string liveDashId;
+    double liveDashDelay = 0;
+
     BrowserClient* browserClient;
     VdrClient* vdrClient;
 
@@ -98,6 +103,7 @@ private:
 
 private:
     std::shared_ptr<std::string> probeFfmpeg(const std::string& url);
+    std::string inputUrl(const std::string& url);
     std::shared_ptr<std::string> probeDash2ts(const std::string& url);
     bool createVideoWithLength(std::string seconds, const std::string& name);
 

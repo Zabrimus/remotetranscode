@@ -85,7 +85,7 @@ if get_option('debug_thrift')
 endif
 
 remotrans = executable('remotrans', 'main.cpp', 'logger.cpp', 'streamhandler.cpp', 'mse.cpp', 'download.cpp', 'transcodeconfig.cpp',
-                        'm3u8handler.cpp', 'thrift-services/src-client/BrowserClient.cpp', 'thrift-services/src-client/VdrClient.cpp',
+                        'm3u8handler.cpp', 'livedash.cpp', 'thrift-services/src-client/BrowserClient.cpp', 'thrift-services/src-client/VdrClient.cpp',
                         'thrift-services/src-gen/CommonService.cpp', 'thrift-services/src-gen/common_types.cpp',
 	                    'thrift-services/src-gen/CefBrowser.cpp', 'thrift-services/src-gen/cefbrowser_types.cpp',
 	                    'thrift-services/src-gen/VdrPluginWeb.cpp', 'thrift-services/src-gen/pluginweb_types.cpp',
