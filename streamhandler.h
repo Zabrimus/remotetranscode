@@ -31,6 +31,7 @@ private:
     bool enableKodi;
     std::string kodiPath;
     bool isMpdStream;
+    bool isDash = false;             // the url is a DASH manifest
     int capabilities;
 
 public:

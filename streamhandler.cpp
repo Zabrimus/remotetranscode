@@ -131,20 +131,26 @@ std::shared_ptr<std::string> StreamHandler::probeVideo(std::string url, std::str
 
         videoInfo = std::make_shared<std::string>();
         *videoInfo = std::string("m3u video stream");
-    } else if (enableKodi && (endsWith(url, ".mpd") || (url.find("hbbtv.zdf.de/zdfm3/dyn/mpd.php") != std::string::npos))) {
-        videoInfo = probeDash2ts(url);
-        isMpdStream = true;
     } else {
+        // a DASH manifest is recognized by its content, the url may have any name
         livedash::remove(liveDashId);
-        liveDashId.clear();
+        liveDashId = livedash::add(url, userAgent, referer, cookies, liveDashDelay, isDash);
+        liveDashUrl = url;
 
-        std::string path = url.substr(0, url.find('?'));
-        if (endsWith(path, ".mpd") || (url.find("hbbtv.zdf.de/zdfm3/dyn/mpd.php") != std::string::npos)) {
-            liveDashId = livedash::add(url, userAgent, referer, cookies, liveDashDelay);
-            liveDashUrl = url;
+        if (!isDash) {
+            // e.g. the manifest can't be loaded here, but by ffmpeg
+            std::string path = url.substr(0, url.find('?'));
+            isDash = endsWith(path, ".mpd");
         }
 
-        videoInfo = probeFfmpeg(url);
+        if (enableKodi && isDash) {
+            livedash::remove(liveDashId);
+            liveDashId.clear();
+            videoInfo = probeDash2ts(url);
+            isMpdStream = true;
+        } else {
+            videoInfo = probeFfmpeg(url);
+        }
     }
 
     if (videoInfo == nullptr) {
@@ -185,7 +191,7 @@ std::vector<std::string> StreamHandler::prepareStreamCmd(std::string url, std::s
     }
 
     // in case of mpeg-dash ignore the seek command
-    if (!endsWith(url, ".mpd") && (url.find("hbbtv.zdf.de/zdfm3/dyn/mpd.php") == std::string::npos) && inputUrl(url) == url) {
+    if (!isDash) {
         callStr.emplace_back("-ss");
         callStr.emplace_back(position);
     }
@@ -306,11 +312,8 @@ std::vector<std::string> StreamHandler::prepareStreamM3uCmd(std::string url, std
         callStr.emplace_back(std::to_string(transcodeConfig.threads()));
     }
 
-    // in case of mpeg-dash ignore the seek command
-    if (!endsWith(url, ".mpd") && (url.find("hbbtv.zdf.de/zdfm3/dyn/mpd.php") == std::string::npos)) {
-        callStr.emplace_back("-ss");
-        callStr.emplace_back(position);
-    }
+    callStr.emplace_back("-ss");
+    callStr.emplace_back(position);
 
     // add main input
     addNetworkOptions(callStr, m3u.url);
@@ -321,10 +324,8 @@ std::vector<std::string> StreamHandler::prepareStreamM3uCmd(std::string url, std
     // for every input, otherwise the audio starts at 0 after a seek or resume.
     std::vector<std::string> audioMetadata;
     for (auto a : m3u.audio) {
-        if (!endsWith(url, ".mpd") && (url.find("hbbtv.zdf.de/zdfm3/dyn/mpd.php") == std::string::npos)) {
-            callStr.emplace_back("-ss");
-            callStr.emplace_back(position);
-        }
+        callStr.emplace_back("-ss");
+        callStr.emplace_back(position);
 
         // the http options are input options, they apply to the next input only
         if (!referer.empty()) {

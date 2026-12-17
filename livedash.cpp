@@ -125,6 +125,55 @@ static bool fetch(const Entry& e, std::string& body, std::string& location) {
     return true;
 }
 
+// The MPD tag at the start of the url, "" if it is no DASH manifest. The download
+// stops after the tag, a video is not loaded.
+static std::string mpdTag(const Entry& e) {
+    auto uri = uri::parse_uri(e.url);
+    httplib::Client cli(uri.scheme + "://" + uri.authority.host + (uri.authority.port > 0 ? ":" + std::to_string(uri.authority.port) : ""));
+
+    std::string path = uri.path.empty() ? "/" : uri.path;
+    if (!uri.query_string.empty()) {
+        path += "?" + uri.query_string;
+    }
+
+    httplib::Headers headers;
+    if (!e.userAgent.empty()) {
+        headers.emplace("User-Agent", e.userAgent);
+    }
+    if (!e.referer.empty()) {
+        headers.emplace("Referer", e.referer);
+    }
+    if (!e.cookies.empty()) {
+        headers.emplace("Cookie", e.cookies);
+    }
+
+    cli.set_connection_timeout(5);
+    cli.set_read_timeout(15);
+    cli.set_write_timeout(15);
+    cli.set_follow_location(true);
+
+    std::string head;
+    bool found = false;
+    cli.Get(path, headers,
+            [](const httplib::Response& res) {
+                std::string type = res.get_header_value("Content-Type");
+                return res.status == 200 && type.find("video/") == std::string::npos && type.find("audio/") == std::string::npos;
+            },
+            [&](const char *data, size_t length) {
+                head.append(data, length);
+                auto start = head.find("<MPD");
+                found = start != std::string::npos && head.find('>', start) != std::string::npos;
+                return !found && head.size() < 65536;
+            });
+
+    if (!found) {
+        return "";
+    }
+
+    auto start = head.find("<MPD");
+    return head.substr(start, head.find('>', start) - start);
+}
+
 // The manifest with the delay. ffmpeg loads it from localhost, so the BaseURLs of
 // the manifest must be absolute.
 static std::string withDelay(std::string mpd, const std::string& location, double delay) {
@@ -221,24 +270,19 @@ static bool startServer() {
     return true;
 }
 
-std::string add(const std::string& url, const std::string& userAgent, const std::string& referer, const std::string& cookies, double& delay) {
+std::string add(const std::string& url, const std::string& userAgent, const std::string& referer, const std::string& cookies, double& delay, bool& dash) {
+    dash = false;
     if (!startsWith(url, "http://") && !startsWith(url, "https://")) {
         return "";
     }
 
     Entry e { url, userAgent, referer, cookies };
-    std::string mpd, location;
-    if (!fetch(e, mpd, location)) {
+    std::string tag = mpdTag(e);
+    if (tag.empty()) {
         return "";
     }
 
-    auto mpdStart = mpd.find("<MPD");
-    auto mpdEnd = mpdStart == std::string::npos ? std::string::npos : mpd.find('>', mpdStart);
-    if (mpdEnd == std::string::npos) {
-        return "";
-    }
-
-    std::string tag = mpd.substr(mpdStart, mpdEnd - mpdStart);
+    dash = true;
     if (attribute(tag, "type") != "dynamic") {
         return "";
     }
