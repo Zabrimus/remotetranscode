@@ -22,6 +22,9 @@ typedef struct {
     std::vector<media> audio;
 } m3u_stream;
 
+// resolve a (relative) url of a playlist or manifest against the url of the file itself
+std::string resolveUrl(const std::string& base, const std::string& ref);
+
 class M3u8Handler {
 public:
     explicit M3u8Handler(std::string uri, std::string userAgent = "", std::string referer = "", std::string cookies = "");

@@ -20,6 +20,7 @@
 #include "streamhandler.h"
 #include "transcodeconfig.h"
 #include "download.h"
+#include "livedash.h"
 
 TThreadedServer *thriftServer;
 
@@ -602,6 +603,9 @@ int main(int argc, char* argv[]) {
             removeHandler(handler.begin()->first);
         }
     }
+
+    // after ffmpeg, which loads the manifests from there
+    livedash::shutdown();
 
     return 0;
 }

@@ -6,6 +6,7 @@
 #include <fstream>
 #include "streamhandler.h"
 #include "logger.h"
+#include "livedash.h"
 
 std::map<std::string, std::string> transparentVideos;
 
@@ -75,6 +76,7 @@ StreamHandler::~StreamHandler() {
     stopRequest = false;
     stopVideo();
     remove((movie_path + "/" + transparentVideoFile).c_str());
+    livedash::remove(liveDashId);
 
     // the transparent video is kept in memory, every stream has its own one
     transparentVideos.erase(transparentVideoFile);
@@ -129,11 +131,24 @@ std::shared_ptr<std::string> StreamHandler::probeVideo(std::string url, std::str
 
         videoInfo = std::make_shared<std::string>();
         *videoInfo = std::string("m3u video stream");
-    } else if (enableKodi && (endsWith(url, ".mpd") || (url.find("hbbtv.zdf.de/zdfm3/dyn/mpd.php") != std::string::npos))) {
-        videoInfo = probeDash2ts(url);
-        isMpdStream = true;
     } else {
-        videoInfo = probeFfmpeg(url);
+        // a DASH manifest is recognized by its content, the url may have any name
+        livedash::remove(liveDashId);
+        auto type = livedash::add(url, userAgent, referer, cookies, liveDashId);
+        liveDashUrl = url;
+
+        // e.g. the manifest can't be loaded here, but by ffmpeg. It may be a live one.
+        bool isMpd = type != livedash::Type::None || endsWith(url.substr(0, url.find('?')), ".mpd");
+        isLiveDash = isMpd && type != livedash::Type::Static;
+
+        if (enableKodi && isMpd) {
+            livedash::remove(liveDashId);
+            liveDashId.clear();
+            videoInfo = probeDash2ts(url);
+            isMpdStream = true;
+        } else {
+            videoInfo = probeFfmpeg(url);
+        }
     }
 
     if (videoInfo == nullptr) {
@@ -173,15 +188,16 @@ std::vector<std::string> StreamHandler::prepareStreamCmd(std::string url, std::s
         callStr.emplace_back(std::to_string(transcodeConfig.threads()));
     }
 
-    // in case of mpeg-dash ignore the seek command
-    if (!endsWith(url, ".mpd") && (url.find("hbbtv.zdf.de/zdfm3/dyn/mpd.php") == std::string::npos)) {
+    // ffmpeg can't seek in a live manifest and wouldn't deliver anything
+    if (!isLiveDash) {
         callStr.emplace_back("-ss");
         callStr.emplace_back(position);
     }
 
-    addNetworkOptions(callStr, url);
+    std::string input = inputUrl(url);
+    addNetworkOptions(callStr, input);
     callStr.emplace_back("-i");
-    callStr.emplace_back(url);
+    callStr.emplace_back(input);
 
     if (!ffmpegCopy) {
         // copy dedicated streams
@@ -294,11 +310,8 @@ std::vector<std::string> StreamHandler::prepareStreamM3uCmd(std::string url, std
         callStr.emplace_back(std::to_string(transcodeConfig.threads()));
     }
 
-    // in case of mpeg-dash ignore the seek command
-    if (!endsWith(url, ".mpd") && (url.find("hbbtv.zdf.de/zdfm3/dyn/mpd.php") == std::string::npos)) {
-        callStr.emplace_back("-ss");
-        callStr.emplace_back(position);
-    }
+    callStr.emplace_back("-ss");
+    callStr.emplace_back(position);
 
     // add main input
     addNetworkOptions(callStr, m3u.url);
@@ -309,10 +322,8 @@ std::vector<std::string> StreamHandler::prepareStreamM3uCmd(std::string url, std
     // for every input, otherwise the audio starts at 0 after a seek or resume.
     std::vector<std::string> audioMetadata;
     for (auto a : m3u.audio) {
-        if (!endsWith(url, ".mpd") && (url.find("hbbtv.zdf.de/zdfm3/dyn/mpd.php") == std::string::npos)) {
-            callStr.emplace_back("-ss");
-            callStr.emplace_back(position);
-        }
+        callStr.emplace_back("-ss");
+        callStr.emplace_back(position);
 
         // the http options are input options, they apply to the next input only
         if (!referer.empty()) {
@@ -565,6 +576,15 @@ bool StreamHandler::seekTo(std::string pos) {
     return true;
 }
 
+// the url for ffmpeg and ffprobe, a live DASH manifest from livedash
+std::string StreamHandler::inputUrl(const std::string& url) {
+    if (!liveDashId.empty() && url == liveDashUrl) {
+        return livedash::url(liveDashId);
+    }
+
+    return url;
+}
+
 std::shared_ptr<std::string> StreamHandler::probeFfmpeg(const std::string& url) {
     auto output = std::make_shared<std::string>();
     auto videoResult = std::make_shared<std::string>();
@@ -573,12 +593,13 @@ std::shared_ptr<std::string> StreamHandler::probeFfmpeg(const std::string& url) 
 
     // get stream infos
     DEBUG("Starte ffprobe");
+    std::string input = inputUrl(url);
     std::vector<std::string> callStr{
-            "ffprobe", "-hide_banner", "-i", url,
+            "ffprobe", "-hide_banner", "-i", input,
             "-loglevel", "quiet"
     };
 
-    addNetworkOptions(callStr, url);
+    addNetworkOptions(callStr, input);
 
     if (!referer.empty()) {
         callStr.push_back("-referer");

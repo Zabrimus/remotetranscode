@@ -22,8 +22,7 @@ std::vector<std::string> M3u8Handler::split(const std::string &s, char delim) {
     return result;
 }
 
-// resolve a (relative) url of the playlist against the url of the playlist itself
-static std::string resolveUrl(const std::string& base, const std::string& ref) {
+std::string resolveUrl(const std::string& base, const std::string& ref) {
     if (ref.rfind("http://", 0) == 0 || ref.rfind("https://", 0) == 0) {
         return ref;
     }
