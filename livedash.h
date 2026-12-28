@@ -22,6 +22,10 @@ enum class Type {
 // and gets an id. The id stays empty, if ffmpeg has to use the original url.
 Type add(const std::string& url, const std::string& userAgent, const std::string& referer, const std::string& cookies, std::string& id);
 
+// Is this a manifest with several audio tracks (language, audio description) which
+// ffmpeg can play, i.e. which isn't encrypted?
+bool hasAudioSelection(const std::string& url, const std::string& userAgent, const std::string& referer, const std::string& cookies);
+
 void remove(const std::string& id);
 
 // the url for ffmpeg

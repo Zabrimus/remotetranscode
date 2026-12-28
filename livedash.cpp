@@ -4,6 +4,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <set>
 #include <thread>
 #include <vector>
 #include <tinyxml2.h>
@@ -317,6 +318,57 @@ Type add(const std::string& url, const std::string& userAgent, const std::string
     }
 
     return Type::Live;
+}
+
+static bool isEncrypted(const tinyxml2::XMLElement *element) {
+    for (auto e = element->FirstChildElement(); e != nullptr; e = e->NextSiblingElement()) {
+        if (std::string(e->Name()) == "ContentProtection" || isEncrypted(e)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool hasAudioSelection(const std::string& url, const std::string& userAgent, const std::string& referer, const std::string& cookies) {
+    Reply reply;
+    tinyxml2::XMLDocument doc;
+    if (!load(Entry { url, userAgent, referer, cookies }, false, reply) || doc.Parse(reply.body.c_str()) != tinyxml2::XML_SUCCESS) {
+        return false;
+    }
+
+    auto mpd = doc.FirstChildElement("MPD");
+    auto period = mpd != nullptr ? mpd->FirstChildElement("Period") : nullptr;
+    if (period == nullptr || isEncrypted(mpd)) {
+        return false;
+    }
+
+    // the same track may exist with several bitrates or codecs
+    std::set<std::string> tracks;
+    for (auto set = period->FirstChildElement("AdaptationSet"); set != nullptr; set = set->NextSiblingElement("AdaptationSet")) {
+        auto attribute = [set](const char *name) {
+            auto value = set->Attribute(name);
+            return std::string(value != nullptr ? value : "");
+        };
+
+        std::string type = attribute("mimeType");
+        auto representation = set->FirstChildElement("Representation");
+        if (type.empty() && representation != nullptr && representation->Attribute("mimeType") != nullptr) {
+            type = representation->Attribute("mimeType");
+        }
+
+        if (attribute("contentType") != "audio" && !startsWith(type, "audio/")) {
+            continue;
+        }
+
+        std::string track = attribute("lang");
+        for (auto name : { "Role", "Accessibility" }) {
+            auto e = set->FirstChildElement(name);
+            track += std::string("|") + (e != nullptr && e->Attribute("value") != nullptr ? e->Attribute("value") : "");
+        }
+        tracks.insert(track);
+    }
+
+    return tracks.size() > 1;
 }
 
 void remove(const std::string& id) {

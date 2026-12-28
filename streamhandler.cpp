@@ -176,7 +176,17 @@ std::shared_ptr<std::string> StreamHandler::probeVideo(std::string url, std::str
         bool isMpd = type != livedash::Type::None || endsWith(url.substr(0, url.find('?')), ".mpd");
         isLiveDash = isMpd && type != livedash::Type::Static;
 
-        if (enableKodi && isMpd) {
+        // r_dash2ts sends one audio track only. With several ones ffmpeg plays the video, then
+        // VDR gets all of them and the application can select one.
+        bool audioSelection = enableKodi && type == livedash::Type::Static &&
+                              livedash::hasAudioSelection(url, userAgent, referer, cookies);
+        if (audioSelection) {
+            videoInfo = probeFfmpeg(url);
+        }
+
+        if (videoInfo != nullptr) {
+            DEBUG("Several audio tracks, the video is played by ffmpeg");
+        } else if (enableKodi && isMpd) {
             livedash::remove(liveDashId);
             liveDashId.clear();
             videoInfo = probeDash2ts(url);
@@ -710,8 +720,9 @@ std::shared_ptr<std::string> StreamHandler::probeFfmpeg(const std::string& url) 
     int bestWidth = -1;
     json bestVideo;
 
-    unsigned long bestAudioBitrate = 0;
-    json bestAudio;
+    // the audio track with the best bitrate for each language
+    std::vector<std::pair<std::string, json>> bestAudio;
+    std::map<std::string, unsigned long> bestAudioBitrate;
 
     auto prgs = st["programs"];
 
@@ -798,13 +809,25 @@ std::shared_ptr<std::string> StreamHandler::probeFfmpeg(const std::string& url) 
                             std::string br = el["tags"]["variant_bitrate"];
                             unsigned long currentBitrate = std::atol(br.c_str());
 
-                            DEBUG("CurrentBitrate: {}, BestBitrate {}", currentBitrate, bestAudioBitrate);
+                            std::string track = el["tags"].value("language", "");
+                            if (el.contains("disposition") && el["disposition"].value("visual_impaired", 0) != 0) {
+                                track += "|description";
+                            }
 
-                            if (currentBitrate > bestAudioBitrate) {
-                                bestAudioBitrate = currentBitrate;
-                                bestAudio = el;
+                            auto &bestBitrate = bestAudioBitrate[track];
+                            DEBUG("Track '{}', CurrentBitrate: {}, BestBitrate {}", track, currentBitrate, bestBitrate);
 
-                                DEBUG("Set Best AUDIO to {}", bestAudio.dump());
+                            if (currentBitrate > bestBitrate) {
+                                bestBitrate = currentBitrate;
+
+                                auto best = std::find_if(bestAudio.begin(), bestAudio.end(), [&track](const auto &a) { return a.first == track; });
+                                if (best == bestAudio.end()) {
+                                    bestAudio.emplace_back(track, el);
+                                } else {
+                                    best->second = el;
+                                }
+
+                                DEBUG("Set Best AUDIO to {}", el.dump());
                             }
                         } else if (el["tags"].contains("language")) {
                             // always add this audio track
@@ -824,8 +847,8 @@ std::shared_ptr<std::string> StreamHandler::probeFfmpeg(const std::string& url) 
             bestProgram.push_back(bestVideo);
         }
 
-        if (bestAudio.size() > 0) {
-            bestProgram.push_back(bestAudio);
+        for (const auto &a : bestAudio) {
+            bestProgram.push_back(a.second);
         }
     }
 
@@ -909,6 +932,25 @@ std::shared_ptr<std::string> StreamHandler::probeDash2ts(const std::string& url)
 
     duration = std::to_string(tdur / 1000 + 1);
     capabilities = tcap;
+
+    // the only audio track: codec, channels, audio description, language (may be empty)
+    char codec[32] = "";
+    char language[64] = "";
+    int channels = 0;
+    int description = 0;
+    auto audio = output->find("dash2ts audio:");
+    if (audio != std::string::npos &&
+        sscanf(output->substr(audio).c_str(), "dash2ts audio:%31[^:]:%d:%d:%63[^\n]", codec, &channels, &description, language) >= 3) {
+        json st;
+        st["codec_type"] = "audio";
+        st["codec_name"] = codec;
+        st["channels"] = channels;
+        st["tags"]["language"] = language;
+        st["disposition"]["visual_impaired"] = description;
+
+        bstreams = json::array();
+        bstreams.push_back(st);
+    }
 
     DEBUG("Duration: {}", (tdur / 1000));
     DEBUG("Time:     {}", ttime);
