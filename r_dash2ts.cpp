@@ -1,4 +1,5 @@
 #include <unistd.h>
+#include <algorithm>
 #include <iomanip>
 #include "streamplayer.h"
 #include "addonhandler.h"
@@ -34,6 +35,7 @@ void usage() {
     printf("                 -k path_to_kodi\n");
     printf("                 -p probeFfmpeg only\n");
     printf("                 -s start position in seconds\n");
+    printf("                 -b seconds behind the live edge, for a live stream instead of -s\n");
     printf("                 [-l <level>] \n");
 }
 
@@ -47,11 +49,12 @@ int main(int argc, char *argv[]) {
     int loglevel = 1;
     bool probeOnly = false;
     int startPosition = 0;
+    int behindLive = 0;
 
     use_TCP = false;
 
     int c;
-    while ((c = getopt(argc, argv, "u:a:c:r:k:l:ps:")) != -1) {
+    while ((c = getopt(argc, argv, "u:a:c:r:k:l:ps:b:")) != -1) {
         switch (c) {
             case 'u': // URL to Manifest
                 url = std::string(optarg);
@@ -83,6 +86,10 @@ int main(int argc, char *argv[]) {
 
             case 's': // start position
                 startPosition = atoi(optarg);
+                continue;
+
+            case 'b': // seconds behind the live edge
+                behindLive = atoi(optarg);
                 continue;
 
             default:
@@ -172,6 +179,13 @@ int main(int argc, char *argv[]) {
     } else {
         ERROR("Unable to open URL {}", url);
         exit(EXIT_FAILURE);
+    }
+
+    // The position counts from the begin of the time shift buffer, 0 would be the oldest
+    // picture (e.g. 2 hours ago). The total time ends at the live edge.
+    if (handler->IsRealTimeStream()) {
+        startPosition = std::max(0, handler->GetTotalTime(0, true) / 1000 - behindLive);
+        INFO("Live stream, start at {} s, {} s behind the live edge", startPosition, behindLive);
     }
 
     // start streaming

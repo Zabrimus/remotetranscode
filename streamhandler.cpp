@@ -175,6 +175,7 @@ std::shared_ptr<std::string> StreamHandler::probeVideo(std::string url, std::str
         // e.g. the manifest can't be loaded here, but by ffmpeg. It may be a live one.
         bool isMpd = type != livedash::Type::None || endsWith(url.substr(0, url.find('?')), ".mpd");
         isLiveDash = isMpd && type != livedash::Type::Static;
+        liveOrigin = -1;
 
         // r_dash2ts sends one audio track only. With several ones ffmpeg plays the video, then
         // VDR gets all of them and the application can select one.
@@ -433,7 +434,7 @@ std::vector<std::string> StreamHandler::prepareStreamM3uCmd(std::string url, std
 
 std::vector<std::string>
 StreamHandler::prepareStreamDash2tsCmd(std::string url, std::string position, std::string cookies, std::string referer,
-                                       std::string userAgent) {
+                                       std::string userAgent, int behindLive) {
     std::string exepath = getexepath();
     std::string dash2ts_bin = exepath.substr(0, exepath.find_last_of('/')) + "/r_dash2ts";
 
@@ -446,7 +447,8 @@ StreamHandler::prepareStreamDash2tsCmd(std::string url, std::string position, st
             "-c", cookies,
             "-r", referer,
             "-k", kodiPath,
-            "-s", position
+            "-s", position,
+            "-b", std::to_string(behindLive)
     };
 
     return callStr;
@@ -467,6 +469,20 @@ bool StreamHandler::streamVideo(std::string url, std::string position, std::stri
     stopRequest = false;
     streamError = false;
 
+    // The position of a live stream counts from its first start. After a pause it is
+    // further behind the live edge.
+    int behindLive = 0;
+    if (isLiveDash) {
+        double now = std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+        double pos = std::atof(position.c_str());
+        if (liveOrigin >= 0) {
+            behindLive = (int) std::max(0.0, now - liveOrigin - pos);
+        }
+        liveOrigin = now - pos - behindLive;
+        livedash::setBehind(liveDashId, behindLive);
+        DEBUG("Live DASH: start {} s behind the live edge", behindLive);
+    }
+
     // create parameter list
     std::vector<std::string> callStr;
 
@@ -475,7 +491,7 @@ bool StreamHandler::streamVideo(std::string url, std::string position, std::stri
         callStr = prepareStreamM3uCmd(url, position, cookies, referer, userAgent);
     } else if (isMpdStream) {
         DEBUG("Pepare stream video (dash2ts)");
-        callStr = prepareStreamDash2tsCmd(url, position, cookies, referer, userAgent);
+        callStr = prepareStreamDash2tsCmd(url, position, cookies, referer, userAgent, behindLive);
     } else {
         DEBUG("Pepare stream video (non-m3u)");
         callStr = prepareStreamCmd(url, position, cookies, referer, userAgent);

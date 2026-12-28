@@ -26,6 +26,7 @@ struct Entry {
     std::string userAgent;
     std::string referer;
     std::string cookies;
+    int behind = 0;                         // additional seconds behind the live edge
 };
 
 struct Reply {
@@ -189,7 +190,7 @@ static double resolveElement(tinyxml2::XMLElement *element, std::string base, do
 }
 
 // the manifest for ffmpeg, "" if it is not usable
-static std::string convert(const Reply& reply) {
+static std::string convert(const Reply& reply, int behind) {
     tinyxml2::XMLDocument doc;
     if (doc.Parse(reply.body.c_str(), reply.body.size()) != tinyxml2::XML_SUCCESS) {
         ERROR("Live DASH: unable to parse {}: {}", reply.location, doc.ErrorStr());
@@ -216,6 +217,19 @@ static std::string convert(const Reply& reply) {
 
     // ffmpeg needs complete segments: the last one may just have been finished
     delay = std::ceil(std::max(delay, 2 * segment));
+
+    // The segment numbers count from the start of the period, ffmpeg ignores it. ARD moves
+    // it to play a live stream from an earlier time ("offset-1800").
+    auto period = mpd->FirstChildElement("Period");
+    if (segment > 0 && period != nullptr && period->NextSiblingElement("Period") == nullptr) {
+        double start = isoDuration(period->Attribute("start"));
+        delay += start;
+        if (depth > 0) {
+            depth += start;
+            mpd->SetAttribute("timeShiftBufferDepth", ("PT" + std::to_string((long) std::ceil(depth)) + "S").c_str());
+        }
+    }
+    delay += behind;
     mpd->SetAttribute("suggestedPresentationDelay", ("PT" + std::to_string((long) delay) + "S").c_str());
 
     // Missing means that all segments are available. ffmpeg takes it as 0 and goes
@@ -250,7 +264,7 @@ static void serve(const httplib::Request& req, httplib::Response& res) {
         return;
     }
 
-    std::string mpd = convert(reply);
+    std::string mpd = convert(reply, e.behind);
     if (mpd.empty()) {
         res.status = 502;
         return;
@@ -287,7 +301,7 @@ static bool startServer() {
 Type add(const std::string& url, const std::string& userAgent, const std::string& referer, const std::string& cookies, std::string& id) {
     id.clear();
 
-    Entry e { url, userAgent, referer, cookies };
+    Entry e { url, userAgent, referer, cookies, 0 };
     Reply reply;
     size_t start;
     if (!load(e, true, reply)) {
@@ -332,7 +346,7 @@ static bool isEncrypted(const tinyxml2::XMLElement *element) {
 bool hasAudioSelection(const std::string& url, const std::string& userAgent, const std::string& referer, const std::string& cookies) {
     Reply reply;
     tinyxml2::XMLDocument doc;
-    if (!load(Entry { url, userAgent, referer, cookies }, false, reply) || doc.Parse(reply.body.c_str()) != tinyxml2::XML_SUCCESS) {
+    if (!load(Entry { url, userAgent, referer, cookies, 0 }, false, reply) || doc.Parse(reply.body.c_str()) != tinyxml2::XML_SUCCESS) {
         return false;
     }
 
@@ -369,6 +383,14 @@ bool hasAudioSelection(const std::string& url, const std::string& userAgent, con
     }
 
     return tracks.size() > 1;
+}
+
+void setBehind(const std::string& id, int seconds) {
+    std::lock_guard<std::mutex> lock(mutex);
+    auto it = entries.find(id);
+    if (it != entries.end()) {
+        it->second.behind = seconds;
+    }
 }
 
 void remove(const std::string& id) {

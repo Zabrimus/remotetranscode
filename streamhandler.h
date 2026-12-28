@@ -44,6 +44,7 @@ private:
     std::string kodiPath;
     bool isMpdStream;
     bool isLiveDash = false;         // the url is a live DASH manifest
+    double liveOrigin = -1;          // the time (s) when position 0 was live, -1 before the start
     int capabilities;
 
 public:
@@ -123,5 +124,5 @@ private:
 
     std::vector<std::string> prepareStreamCmd(std::string url, std::string position, std::string cookies, std::string referer, std::string userAgent);
     std::vector<std::string> prepareStreamM3uCmd(std::string url, std::string position, std::string cookies, std::string referer, std::string userAgent);
-    std::vector<std::string> prepareStreamDash2tsCmd(std::string url, std::string position, std::string cookies, std::string referer, std::string userAgent);
+    std::vector<std::string> prepareStreamDash2tsCmd(std::string url, std::string position, std::string cookies, std::string referer, std::string userAgent, int behindLive);
 };

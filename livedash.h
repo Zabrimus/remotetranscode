@@ -26,6 +26,9 @@ Type add(const std::string& url, const std::string& userAgent, const std::string
 // ffmpeg can play, i.e. which isn't encrypted?
 bool hasAudioSelection(const std::string& url, const std::string& userAgent, const std::string& referer, const std::string& cookies);
 
+// ffmpeg starts this number of seconds further behind the live edge
+void setBehind(const std::string& id, int seconds);
+
 void remove(const std::string& id);
 
 // the url for ffmpeg
