@@ -671,7 +671,7 @@ std::shared_ptr<std::string> StreamHandler::probeFfmpeg(const std::string& url) 
     callStr.push_back("-show_streams");
 
     callStr.push_back("-show_entries");
-    callStr.push_back("format=duration");
+    callStr.push_back("format=duration,format_name");
 
     TinyProcessLib::Process process(callStr, "", [output](const char *bytes, size_t n) {
         *output += std::string(bytes, n);
@@ -720,7 +720,9 @@ std::shared_ptr<std::string> StreamHandler::probeFfmpeg(const std::string& url) 
     int bestWidth = -1;
     json bestVideo;
 
-    // the audio track with the best bitrate for each language
+    // the audio track with the best bitrate for each language, with DASH also for each codec:
+    // there the application may select e.g. AAC instead of E-AC-3
+    bool isDash = st.contains("format") && st["format"].value("format_name", "").find("dash") != std::string::npos;
     std::vector<std::pair<std::string, json>> bestAudio;
     std::map<std::string, unsigned long> bestAudioBitrate;
 
@@ -812,6 +814,9 @@ std::shared_ptr<std::string> StreamHandler::probeFfmpeg(const std::string& url) 
                             std::string track = el["tags"].value("language", "");
                             if (el.contains("disposition") && el["disposition"].value("visual_impaired", 0) != 0) {
                                 track += "|description";
+                            }
+                            if (isDash) {
+                                track += "|" + el.value("codec_name", "");
                             }
 
                             auto &bestBitrate = bestAudioBitrate[track];
