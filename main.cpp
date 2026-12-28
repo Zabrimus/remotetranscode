@@ -120,7 +120,7 @@ void RemoteTranscoderServer::Probe(std::string &_return, const ProbeType &input)
     auto videoInfo = stream->probeVideo(input.url, "0", input.cookies, input.referer, input.userAgent, input.postfix);
 
     if (videoInfo == nullptr) {
-        throw createException(401, "Unable to probeFfmpeg video");
+        throw createException(PROBE_ERROR_BASE + stream->getProbeError(), "Unable to probe the video");
     } else {
         _return = *videoInfo;
     }
