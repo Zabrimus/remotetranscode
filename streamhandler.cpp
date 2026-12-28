@@ -134,16 +134,14 @@ std::shared_ptr<std::string> StreamHandler::probeVideo(std::string url, std::str
     } else {
         // a DASH manifest is recognized by its content, the url may have any name
         livedash::remove(liveDashId);
-        liveDashId = livedash::add(url, userAgent, referer, cookies, liveDashDelay, isDash);
+        auto type = livedash::add(url, userAgent, referer, cookies, liveDashId);
         liveDashUrl = url;
 
-        if (!isDash) {
-            // e.g. the manifest can't be loaded here, but by ffmpeg
-            std::string path = url.substr(0, url.find('?'));
-            isDash = endsWith(path, ".mpd");
-        }
+        // e.g. the manifest can't be loaded here, but by ffmpeg. It may be a live one.
+        bool isMpd = type != livedash::Type::None || endsWith(url.substr(0, url.find('?')), ".mpd");
+        isLiveDash = isMpd && type != livedash::Type::Static;
 
-        if (enableKodi && isDash) {
+        if (enableKodi && isMpd) {
             livedash::remove(liveDashId);
             liveDashId.clear();
             videoInfo = probeDash2ts(url);
@@ -190,8 +188,8 @@ std::vector<std::string> StreamHandler::prepareStreamCmd(std::string url, std::s
         callStr.emplace_back(std::to_string(transcodeConfig.threads()));
     }
 
-    // in case of mpeg-dash ignore the seek command
-    if (!isDash) {
+    // ffmpeg can't seek in a live manifest and wouldn't deliver anything
+    if (!isLiveDash) {
         callStr.emplace_back("-ss");
         callStr.emplace_back(position);
     }
@@ -581,7 +579,7 @@ bool StreamHandler::seekTo(std::string pos) {
 // the url for ffmpeg and ffprobe, a live DASH manifest from livedash
 std::string StreamHandler::inputUrl(const std::string& url) {
     if (!liveDashId.empty() && url == liveDashUrl) {
-        return livedash::url(liveDashId, liveDashDelay);
+        return livedash::url(liveDashId);
     }
 
     return url;

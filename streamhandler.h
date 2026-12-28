@@ -31,7 +31,7 @@ private:
     bool enableKodi;
     std::string kodiPath;
     bool isMpdStream;
-    bool isDash = false;             // the url is a DASH manifest
+    bool isLiveDash = false;         // the url is a live DASH manifest
     int capabilities;
 
 public:
@@ -92,7 +92,6 @@ private:
     // live DASH: ffmpeg gets the manifest from livedash
     std::string liveDashUrl;
     std::string liveDashId;
-    double liveDashDelay = 0;
 
     BrowserClient* browserClient;
     VdrClient* vdrClient;

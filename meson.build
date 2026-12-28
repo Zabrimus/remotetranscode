@@ -60,6 +60,11 @@ mini_proj = subproject('mini')
 mini_dep = mini_proj.get_variable('mini_dep')
 
 #
+# tinyxml2
+#
+tinyxml2_dep = dependency('tinyxml2')
+
+#
 # dash2ts
 #
 dash2ts_proj = subproject('dash2ts')
@@ -94,7 +99,7 @@ remotrans = executable('remotrans', 'main.cpp', 'logger.cpp', 'streamhandler.cpp
                         cpp_args : trans_compile_args,
                         install : true,
                         install_dir : bin_dir,
-                        dependencies: [mini_dep, spdlog_dep, tiny_process_library_dep, openssl_dep, thrift_dep])
+                        dependencies: [mini_dep, spdlog_dep, tiny_process_library_dep, openssl_dep, thrift_dep, tinyxml2_dep])
 
 r_dash2ts = executable('r_dash2ts', 'r_dash2ts.cpp', 'logger.cpp',
                        cpp_args : trans_compile_args,

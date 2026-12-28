@@ -1,17 +1,24 @@
+#include <algorithm>
+#include <chrono>
+#include <cmath>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <thread>
+#include <vector>
+#include <tinyxml2.h>
 #include "livedash.h"
 #include "logger.h"
-#include "uri_parser.h"
-
-#define CPPHTTPLIB_OPENSSL_SUPPORT
-#include "httplib.h"
+#include "m3u8handler.h"
 
 namespace livedash {
 
 // seconds behind the live edge, if the manifest has no delay
-#define DEFAULT_DELAY 10
+static const double DEFAULT_DELAY = 10;
+
+// Seconds for one manifest including all redirects. ffmpeg waits 15 s for it, and
+// the probe holds the lock of all streams.
+static const int LOAD_TIMEOUT = 12;
 
 struct Entry {
     std::string url;
@@ -20,30 +27,37 @@ struct Entry {
     std::string cookies;
 };
 
+struct Reply {
+    std::string body;
+    std::string location;                   // the url after all redirects
+    std::vector<std::string> setCookies;    // of all replies, the segments may need them
+};
+
 static std::mutex mutex;
 static std::map<std::string, Entry> entries;
 static int lastId = 0;
-static httplib::Server *server = nullptr;
+static std::unique_ptr<httplib::Server> server;
+static std::thread serverThread;
 static int port = -1;
 
 static bool startsWith(const std::string& str, const std::string& prefix) {
     return str.rfind(prefix, 0) == 0;
 }
 
-// an ISO 8601 duration like PT32M18.005S in s, 0 if unknown
-static double isoDuration(const std::string& text) {
+// an ISO 8601 duration like PT32M18.005S in s, 0 if missing or unknown
+static double isoDuration(const char *text) {
     double seconds = 0;
     bool time = false;
     std::string number;
-    for (char c : text) {
-        if (c == 'T') {
+    for (const char *c = text; c != nullptr && *c != 0; ++c) {
+        if (*c == 'T') {
             time = true;
-        } else if (isdigit(c) || c == '.') {
-            number += c;
+        } else if ((*c >= '0' && *c <= '9') || *c == '.') {
+            number += *c;
         } else if (!number.empty()) {
             double v = std::atof(number.c_str());
             number.clear();
-            switch (c) {
+            switch (*c) {
                 case 'D': seconds += v * 86400; break;
                 case 'H': seconds += v * 3600; break;
                 case 'M': seconds += time ? v * 60 : 0; break;
@@ -55,49 +69,28 @@ static double isoDuration(const std::string& text) {
     return seconds;
 }
 
-static std::string xmlEscape(const std::string& text) {
-    std::string out;
-    for (char c : text) {
-        switch (c) {
-            case '&': out += "&amp;"; break;
-            case '<': out += "&lt;"; break;
-            case '>': out += "&gt;"; break;
-            case '"': out += "&quot;"; break;
-            default: out += c;
-        }
-    }
-    return out;
+static std::string trim(const char *text) {
+    std::string str = text != nullptr ? text : "";
+    str.erase(0, str.find_first_not_of(" \t\r\n"));
+    str.erase(str.find_last_not_of(" \t\r\n") + 1);
+    return str;
 }
 
-// the position of an attribute in a tag, with the white space before
-static std::string::size_type attributePos(const std::string& tag, const std::string& name) {
-    for (auto pos = tag.find(name + "=\""); pos != std::string::npos; pos = tag.find(name + "=\"", pos + 1)) {
-        if (pos > 0 && isspace(tag[pos - 1])) {
-            return pos - 1;
-        }
-    }
-    return std::string::npos;
+// Position after the MPD start tag, npos if it is not (completely) there. start is
+// the position of the tag.
+static size_t findMpdTag(const std::string& text, size_t& start) {
+    start = text.find("<MPD");
+    auto end = start == std::string::npos ? start : text.find('>', start);
+    return end == std::string::npos ? end : end + 1;
 }
 
-// the value of an attribute in a tag, "" if missing
-static std::string attribute(const std::string& tag, const std::string& name) {
-    auto pos = attributePos(tag, name);
-    if (pos == std::string::npos) {
-        return "";
-    }
-    pos += name.size() + 3;
-    return tag.substr(pos, tag.find('"', pos) - pos);
-}
-
-// the same request as the browser and ffmpeg would do
-static bool fetch(const Entry& e, std::string& body, std::string& location) {
-    auto uri = uri::parse_uri(e.url);
-    httplib::Client cli(uri.scheme + "://" + uri.authority.host + (uri.authority.port > 0 ? ":" + std::to_string(uri.authority.port) : ""));
-
-    std::string path = uri.path.empty() ? "/" : uri.path;
-    if (!uri.query_string.empty()) {
-        path += "?" + uri.query_string;
-    }
+// The same request as the browser and ffmpeg would do. With tagOnly the download
+// stops after the MPD tag, a video is not loaded.
+//
+// The redirects are followed here: httplib forgets the cookies of a redirect, returns
+// a relative location as it is and changes the encoding of the path.
+static bool load(const Entry& e, bool tagOnly, Reply& reply) {
+    auto end = std::chrono::steady_clock::now() + std::chrono::seconds(LOAD_TIMEOUT);
 
     httplib::Headers headers;
     if (!e.userAgent.empty()) {
@@ -110,121 +103,131 @@ static bool fetch(const Entry& e, std::string& body, std::string& location) {
         headers.emplace("Cookie", e.cookies);
     }
 
-    cli.set_connection_timeout(5);
-    cli.set_read_timeout(15);
-    cli.set_write_timeout(15);
-    cli.set_follow_location(true);
-    auto res = cli.Get(path, headers);
-    if (res == nullptr || res->status != 200) {
-        ERROR("Live DASH: unable to load {}", e.url);
-        return false;
-    }
-
-    body = res->body;
-    location = res->location.empty() ? e.url : res->location;
-    return true;
-}
-
-// The MPD tag at the start of the url, "" if it is no DASH manifest. The download
-// stops after the tag, a video is not loaded.
-static std::string mpdTag(const Entry& e) {
-    auto uri = uri::parse_uri(e.url);
-    httplib::Client cli(uri.scheme + "://" + uri.authority.host + (uri.authority.port > 0 ? ":" + std::to_string(uri.authority.port) : ""));
-
-    std::string path = uri.path.empty() ? "/" : uri.path;
-    if (!uri.query_string.empty()) {
-        path += "?" + uri.query_string;
-    }
-
-    httplib::Headers headers;
-    if (!e.userAgent.empty()) {
-        headers.emplace("User-Agent", e.userAgent);
-    }
-    if (!e.referer.empty()) {
-        headers.emplace("Referer", e.referer);
-    }
-    if (!e.cookies.empty()) {
-        headers.emplace("Cookie", e.cookies);
-    }
-
-    cli.set_connection_timeout(5);
-    cli.set_read_timeout(15);
-    cli.set_write_timeout(15);
-    cli.set_follow_location(true);
-
-    std::string head;
-    bool found = false;
-    cli.Get(path, headers,
-            [](const httplib::Response& res) {
-                std::string type = res.get_header_value("Content-Type");
-                return res.status == 200 && type.find("video/") == std::string::npos && type.find("audio/") == std::string::npos;
-            },
-            [&](const char *data, size_t length) {
-                head.append(data, length);
-                auto start = head.find("<MPD");
-                found = start != std::string::npos && head.find('>', start) != std::string::npos;
-                return !found && head.size() < 65536;
-            });
-
-    if (!found) {
-        return "";
-    }
-
-    auto start = head.find("<MPD");
-    return head.substr(start, head.find('>', start) - start);
-}
-
-// The manifest with the delay. ffmpeg loads it from localhost, so the BaseURLs of
-// the manifest must be absolute.
-static std::string withDelay(std::string mpd, const std::string& location, double delay) {
-    auto mpdStart = mpd.find("<MPD");
-    auto mpdEnd = mpd.find('>', mpdStart);
-
-    std::string tag = mpd.substr(mpdStart, mpdEnd - mpdStart);
-    auto pos = attributePos(tag, "suggestedPresentationDelay");
-    if (pos != std::string::npos) {
-        tag.erase(pos, tag.find('"', tag.find('"', pos) + 1) + 1 - pos);
-    }
-    tag.insert(4, " suggestedPresentationDelay=\"PT" + std::to_string((int) delay) + "S\"");
-    mpd.replace(mpdStart, mpdEnd - mpdStart, tag);
-    mpdEnd = mpdStart + tag.size();
-
-    auto uri = uri::parse_uri(location);
-    std::string origin = uri.scheme + "://" + uri.authority.authority;
-    std::string dir = location.substr(0, location.find('?'));
-    dir = dir.substr(0, dir.find_last_of('/') + 1);
-
-    // the BaseURLs of the MPD, the ones of the periods are relative to them
-    auto period = mpd.find("<Period", mpdEnd);
-    bool found = false;
-    for (pos = mpd.find("<BaseURL", mpdEnd); pos < period; pos = mpd.find("<BaseURL", pos + 1)) {
-        auto start = mpd.find('>', pos) + 1;
-        auto end = mpd.find("</BaseURL>", start);
-        if (end == std::string::npos || end > period) {
-            break;
+    reply.location = e.url;
+    for (int redirects = 0; redirects < 10; ++redirects) {
+        auto left = std::chrono::duration_cast<std::chrono::milliseconds>(end - std::chrono::steady_clock::now());
+        if (left.count() <= 0 || (!startsWith(reply.location, "http://") && !startsWith(reply.location, "https://"))) {
+            return false;
         }
-        found = true;
 
-        std::string base = mpd.substr(start, end - start);
-        if (startsWith(base, "http://") || startsWith(base, "https://")) {
+        std::string url = reply.location.substr(0, reply.location.find('#'));
+        auto pathStart = url.find_first_of("/?", url.find("://") + 3);
+        std::string path = pathStart == std::string::npos ? "/" : url.substr(pathStart);
+        if (path[0] != '/') {
+            path.insert(0, "/");
+        }
+
+        httplib::Client cli(url.substr(0, pathStart));
+        cli.set_connection_timeout(std::min<std::chrono::milliseconds>(left, std::chrono::seconds(5)));
+        cli.set_max_timeout(left);
+        cli.set_url_encode(false);      // the url is encoded already
+
+        int status = 0;
+        std::string next;
+        bool complete = false;
+        reply.body.clear();
+
+        auto res = cli.Get(path, headers,
+                [&](const httplib::Response& r) {
+                    status = r.status;
+                    next = r.get_header_value("Location");
+                    for (size_t i = 0; i < r.get_header_value_count("Set-Cookie"); ++i) {
+                        reply.setCookies.push_back(r.get_header_value("Set-Cookie", "", i));
+                    }
+
+                    std::string type = r.get_header_value("Content-Type");
+                    return status == 200 && !startsWith(type, "video/") && !startsWith(type, "audio/");
+                },
+                [&](const char *data, size_t length) {
+                    reply.body.append(data, length);
+                    size_t start;
+                    complete = tagOnly && findMpdTag(reply.body, start) != std::string::npos;
+                    return !complete && (!tagOnly || reply.body.size() < 65536);
+                });
+
+        if (status >= 301 && status <= 308 && !next.empty()) {
+            reply.location = resolveUrl(reply.location, next);
             continue;
-        } else if (startsWith(base, "//")) {
-            base = xmlEscape(uri.scheme) + ":" + base;
-        } else if (startsWith(base, "/")) {
-            base = xmlEscape(origin) + base;
-        } else {
-            base = xmlEscape(dir) + base;
         }
 
-        mpd.replace(start, end - start, base);
-        period = mpd.find("<Period", mpdEnd);
+        return status == 200 && (complete || res != nullptr);
     }
 
-    if (!found) {
-        mpd.insert(mpdEnd + 1, "\n  <BaseURL>" + xmlEscape(dir) + "</BaseURL>");
+    return false;
+}
+
+// Makes the BaseURLs of the element and its children absolute, because ffmpeg loads
+// the manifest from localhost. Returns the longest duration of a segment in s.
+static double resolveElement(tinyxml2::XMLElement *element, std::string base, double timescale) {
+    std::string parent = base;
+    for (auto e = element->FirstChildElement("BaseURL"); e != nullptr; e = e->NextSiblingElement("BaseURL")) {
+        std::string url = trim(e->GetText());
+        url = url.empty() ? parent : resolveUrl(parent, url);
+        if (e == element->FirstChildElement("BaseURL")) {
+            base = url;
+        }
+        e->SetText(url.c_str());
     }
 
-    return mpd;
+    double duration = 0;
+    auto segments = element->FirstChildElement("SegmentTemplate");
+    if (segments != nullptr) {
+        timescale = segments->DoubleAttribute("timescale", timescale);
+        if (timescale > 0) {
+            duration = segments->DoubleAttribute("duration") / timescale;
+        }
+    }
+
+    for (auto name : { "Period", "AdaptationSet", "Representation" }) {
+        for (auto e = element->FirstChildElement(name); e != nullptr; e = e->NextSiblingElement(name)) {
+            duration = std::max(duration, resolveElement(e, base, timescale));
+        }
+    }
+
+    return duration;
+}
+
+// the manifest for ffmpeg, "" if it is not usable
+static std::string convert(const Reply& reply) {
+    tinyxml2::XMLDocument doc;
+    if (doc.Parse(reply.body.c_str(), reply.body.size()) != tinyxml2::XML_SUCCESS) {
+        ERROR("Live DASH: unable to parse {}: {}", reply.location, doc.ErrorStr());
+        return "";
+    }
+
+    auto mpd = doc.FirstChildElement("MPD");
+    if (mpd == nullptr) {
+        ERROR("Live DASH: {} is no manifest", reply.location);
+        return "";
+    }
+
+    if (mpd->FirstChildElement("BaseURL") == nullptr) {
+        mpd->InsertFirstChild(doc.NewElement("BaseURL"));
+    }
+
+    double segment = resolveElement(mpd, resolveUrl(reply.location, ""), 1);
+
+    double depth = isoDuration(mpd->Attribute("timeShiftBufferDepth"));
+    double delay = isoDuration(mpd->Attribute("suggestedPresentationDelay"));
+    if (delay <= 0) {
+        delay = depth > 0 ? std::min(DEFAULT_DELAY, depth / 2) : DEFAULT_DELAY;
+    }
+
+    // ffmpeg needs complete segments: the last one may just have been finished
+    delay = std::ceil(std::max(delay, 2 * segment));
+    mpd->SetAttribute("suggestedPresentationDelay", ("PT" + std::to_string((long) delay) + "S").c_str());
+
+    // Missing means that all segments are available. ffmpeg takes it as 0 and goes
+    // back to the start position with every segment.
+    if (depth <= 0) {
+        mpd->SetAttribute("timeShiftBufferDepth", "P1D");
+    }
+
+    DEBUG("Live DASH {}: ffmpeg starts {} s behind the live edge", reply.location, (long) delay);
+
+    tinyxml2::XMLPrinter printer(nullptr, true);
+    doc.Print(&printer);
+    return printer.CStr();
 }
 
 static void serve(const httplib::Request& req, httplib::Response& res) {
@@ -239,69 +242,81 @@ static void serve(const httplib::Request& req, httplib::Response& res) {
         e = it->second;
     }
 
-    double delay = req.has_param("delay") ? std::atof(req.get_param_value("delay").c_str()) : DEFAULT_DELAY;
-
-    std::string mpd, location;
-    if (!fetch(e, mpd, location) || mpd.find("<MPD") == std::string::npos) {
+    Reply reply;
+    if (!load(e, false, reply)) {
+        ERROR("Live DASH: unable to load {}", e.url);
         res.status = 502;
         return;
     }
 
-    res.set_content(withDelay(mpd, location, delay), "application/dash+xml");
-}
-
-// the server runs until the end of remotrans
-static bool startServer() {
-    if (server != nullptr) {
-        return port > 0;
+    std::string mpd = convert(reply);
+    if (mpd.empty()) {
+        res.status = 502;
+        return;
     }
 
-    server = new httplib::Server();
-    server->Get(R"(/live/(\d+)\.mpd)", serve);
+    for (const auto& c : reply.setCookies) {
+        res.headers.emplace("Set-Cookie", c);
+    }
+    res.set_content(mpd, "application/dash+xml");
+}
 
-    port = server->bind_to_any_port("127.0.0.1");
+// the server runs until shutdown
+static bool startServer() {
+    if (server != nullptr) {
+        return true;
+    }
+
+    auto s = std::make_unique<httplib::Server>();
+    s->Get(R"(/live/(\d+)\.mpd)", serve);
+
+    port = s->bind_to_any_port("127.0.0.1");
     if (port <= 0) {
         ERROR("Live DASH: unable to start the http server");
         return false;
     }
 
-    std::thread([]() { server->listen_after_bind(); }).detach();
+    server = std::move(s);
+    serverThread = std::thread([]() { server->listen_after_bind(); });
+    server->wait_until_ready();
     INFO("Live DASH: http server on port {}", port);
     return true;
 }
 
-std::string add(const std::string& url, const std::string& userAgent, const std::string& referer, const std::string& cookies, double& delay, bool& dash) {
-    dash = false;
-    if (!startsWith(url, "http://") && !startsWith(url, "https://")) {
-        return "";
-    }
+Type add(const std::string& url, const std::string& userAgent, const std::string& referer, const std::string& cookies, std::string& id) {
+    id.clear();
 
     Entry e { url, userAgent, referer, cookies };
-    std::string tag = mpdTag(e);
-    if (tag.empty()) {
-        return "";
+    Reply reply;
+    size_t start;
+    if (!load(e, true, reply)) {
+        return Type::None;
     }
 
-    dash = true;
-    if (attribute(tag, "type") != "dynamic") {
-        return "";
+    auto end = findMpdTag(reply.body, start);
+    if (end == std::string::npos) {
+        return Type::None;
     }
 
-    delay = isoDuration(attribute(tag, "suggestedPresentationDelay"));
-    if (delay <= 0) {
-        delay = DEFAULT_DELAY;
+    // the start tag as an element without content
+    tinyxml2::XMLDocument doc;
+    std::string tag = reply.body.substr(start, end - start - 1) + "/>";
+    if (doc.Parse(tag.c_str()) != tinyxml2::XML_SUCCESS) {
+        return Type::None;
+    }
+
+    if (!doc.RootElement()->Attribute("type", "dynamic")) {
+        return Type::Static;
     }
 
     std::lock_guard<std::mutex> lock(mutex);
-    if (!startServer()) {
-        return "";
+    if (startServer()) {
+        id = std::to_string(++lastId);
+        entries[id] = e;
+        INFO("Live DASH {}: {}", id, url);
     }
 
-    std::string id = std::to_string(++lastId);
-    entries[id] = e;
-
-    INFO("Live DASH {}: ffmpeg starts {} s behind the live edge", url, (int) delay);
-    return id;
+    return Type::Live;
 }
 
 void remove(const std::string& id) {
@@ -309,8 +324,17 @@ void remove(const std::string& id) {
     entries.erase(id);
 }
 
-std::string url(const std::string& id, double delay) {
-    return "http://127.0.0.1:" + std::to_string(port) + "/live/" + id + ".mpd?delay=" + std::to_string((int) delay);
+std::string url(const std::string& id) {
+    return "http://127.0.0.1:" + std::to_string(port) + "/live/" + id + ".mpd";
+}
+
+void shutdown() {
+    // not under the lock, a running request needs it
+    if (server != nullptr) {
+        server->stop();
+        serverThread.join();
+        server.reset();
+    }
 }
 
 }
