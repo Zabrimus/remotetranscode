@@ -42,13 +42,18 @@ std::vector<std::string> split(std::string s, std::string delimiter) {
 // Network options for an input url. Without them ffmpeg/ffprobe wait forever
 // for a hanging server and abort a stream on the first connection reset.
 // Only for http(s), other protocols don't know the reconnect options.
-void addNetworkOptions(std::vector<std::string>& callStr, const std::string& url) {
+void addNetworkOptions(std::vector<std::string>& callStr, const std::string& url, bool reconnect) {
     if (!startsWith(url, "http://") && !startsWith(url, "https://")) {
         return;
     }
 
     callStr.emplace_back("-rw_timeout");
     callStr.emplace_back("15000000"); // microseconds
+
+    if (!reconnect) {
+        return;
+    }
+
     callStr.emplace_back("-reconnect");
     callStr.emplace_back("1");
     callStr.emplace_back("-reconnect_streamed");
@@ -84,6 +89,35 @@ StreamHandler::~StreamHandler() {
     delete browserClient;
 }
 
+// The error of an A/V object of HbbTV (OIPF DAE 7.14.3) for a failed probe
+static int probeErrorCode(const std::string& messages) {
+    auto has = [&messages](std::initializer_list<const char *> texts) {
+        return std::any_of(texts.begin(), texts.end(), [&messages](const char *text) {
+            return messages.find(text) != std::string::npos;
+        });
+    };
+
+    if (has({ "Server returned", "HTTP error" })) {
+        return PROBE_NOT_AVAILABLE;
+    }
+
+    if (has({ "Connection refused", "Connection timed out", "Operation timed out", "Connection reset", "Failed to resolve",
+              "No route to host", "Network is unreachable", "Host is unreachable" })) {
+        return PROBE_NO_CONNECTION;
+    }
+
+    // A server without a Content-Length: ffmpeg reports an I/O error for data it doesn't know
+    if (has({ "Invalid data found", "moov atom not found", "Stream ends prematurely" })) {
+        return PROBE_INVALID_CONTENT;
+    }
+
+    if (has({ "Input/output error" })) {
+        return PROBE_NO_CONNECTION;
+    }
+
+    return PROBE_UNKNOWN_ERROR;
+}
+
 void StreamHandler::setKodi(bool enable, std::string path) {
     this->enableKodi = enable;
     this->kodiPath = std::move(path);
@@ -95,6 +129,7 @@ std::shared_ptr<std::string> StreamHandler::probeVideo(std::string url, std::str
     this->referer = referer;
     this->userAgent = userAgent;
     this->postfix = postfix;
+    probeError = PROBE_NOT_AVAILABLE;
 
     // create transparent video
     DEBUG("Create empty video");
@@ -141,7 +176,17 @@ std::shared_ptr<std::string> StreamHandler::probeVideo(std::string url, std::str
         bool isMpd = type != livedash::Type::None || endsWith(url.substr(0, url.find('?')), ".mpd");
         isLiveDash = isMpd && type != livedash::Type::Static;
 
-        if (enableKodi && isMpd) {
+        // r_dash2ts sends one audio track only. With several ones ffmpeg plays the video, then
+        // VDR gets all of them and the application can select one.
+        bool audioSelection = enableKodi && type == livedash::Type::Static &&
+                              livedash::hasAudioSelection(url, userAgent, referer, cookies);
+        if (audioSelection) {
+            videoInfo = probeFfmpeg(url);
+        }
+
+        if (videoInfo != nullptr) {
+            DEBUG("Several audio tracks, the video is played by ffmpeg");
+        } else if (enableKodi && isMpd) {
             livedash::remove(liveDashId);
             liveDashId.clear();
             videoInfo = probeDash2ts(url);
@@ -587,6 +632,7 @@ std::string StreamHandler::inputUrl(const std::string& url) {
 
 std::shared_ptr<std::string> StreamHandler::probeFfmpeg(const std::string& url) {
     auto output = std::make_shared<std::string>();
+    auto messages = std::make_shared<std::string>();
     auto videoResult = std::make_shared<std::string>();
 
     bstreams.clear();
@@ -596,10 +642,11 @@ std::shared_ptr<std::string> StreamHandler::probeFfmpeg(const std::string& url) 
     std::string input = inputUrl(url);
     std::vector<std::string> callStr{
             "ffprobe", "-hide_banner", "-i", input,
-            "-loglevel", "quiet"
+            "-loglevel", "error"
     };
 
-    addNetworkOptions(callStr, input);
+    // Without a Content-Length ffprobe would reconnect at the end of the file again and again
+    addNetworkOptions(callStr, input, false);
 
     if (!referer.empty()) {
         callStr.push_back("-referer");
@@ -628,13 +675,16 @@ std::shared_ptr<std::string> StreamHandler::probeFfmpeg(const std::string& url) 
 
     TinyProcessLib::Process process(callStr, "", [output](const char *bytes, size_t n) {
         *output += std::string(bytes, n);
+    }, [messages](const char *bytes, size_t n) {
+        *messages += std::string(bytes, n);
     });
 
     int exit = process.get_exit_status();
 
     DEBUG("Probe exit code: {}", exit);
     if (exit != 0) {
-        ERROR("Probe of '{}' failed with exit code {}.", url, exit);
+        probeError = probeErrorCode(*messages);
+        ERROR("Probe of '{}' failed with exit code {}, error {}: {}", url, exit, probeError, *messages);
         return nullptr;
     }
 
@@ -657,7 +707,9 @@ std::shared_ptr<std::string> StreamHandler::probeFfmpeg(const std::string& url) 
         return nullptr;
     }
 
-    if (!st.is_object() || !st.contains("streams")) {
+    // e.g. a file with tracks of an unknown type only
+    if (!st.is_object() || !st.contains("streams") || st["streams"].empty()) {
+        probeError = PROBE_UNSUPPORTED_FORMAT;
         ERROR("Probe of '{}' found no streams.", url);
         return nullptr;
     }
@@ -668,8 +720,9 @@ std::shared_ptr<std::string> StreamHandler::probeFfmpeg(const std::string& url) 
     int bestWidth = -1;
     json bestVideo;
 
-    unsigned long bestAudioBitrate = 0;
-    json bestAudio;
+    // the audio track with the best bitrate for each language
+    std::vector<std::pair<std::string, json>> bestAudio;
+    std::map<std::string, unsigned long> bestAudioBitrate;
 
     auto prgs = st["programs"];
 
@@ -756,13 +809,25 @@ std::shared_ptr<std::string> StreamHandler::probeFfmpeg(const std::string& url) 
                             std::string br = el["tags"]["variant_bitrate"];
                             unsigned long currentBitrate = std::atol(br.c_str());
 
-                            DEBUG("CurrentBitrate: {}, BestBitrate {}", currentBitrate, bestAudioBitrate);
+                            std::string track = el["tags"].value("language", "");
+                            if (el.contains("disposition") && el["disposition"].value("visual_impaired", 0) != 0) {
+                                track += "|description";
+                            }
 
-                            if (currentBitrate > bestAudioBitrate) {
-                                bestAudioBitrate = currentBitrate;
-                                bestAudio = el;
+                            auto &bestBitrate = bestAudioBitrate[track];
+                            DEBUG("Track '{}', CurrentBitrate: {}, BestBitrate {}", track, currentBitrate, bestBitrate);
 
-                                DEBUG("Set Best AUDIO to {}", bestAudio.dump());
+                            if (currentBitrate > bestBitrate) {
+                                bestBitrate = currentBitrate;
+
+                                auto best = std::find_if(bestAudio.begin(), bestAudio.end(), [&track](const auto &a) { return a.first == track; });
+                                if (best == bestAudio.end()) {
+                                    bestAudio.emplace_back(track, el);
+                                } else {
+                                    best->second = el;
+                                }
+
+                                DEBUG("Set Best AUDIO to {}", el.dump());
                             }
                         } else if (el["tags"].contains("language")) {
                             // always add this audio track
@@ -782,8 +847,8 @@ std::shared_ptr<std::string> StreamHandler::probeFfmpeg(const std::string& url) 
             bestProgram.push_back(bestVideo);
         }
 
-        if (bestAudio.size() > 0) {
-            bestProgram.push_back(bestAudio);
+        for (const auto &a : bestAudio) {
+            bestProgram.push_back(a.second);
         }
     }
 
@@ -867,6 +932,25 @@ std::shared_ptr<std::string> StreamHandler::probeDash2ts(const std::string& url)
 
     duration = std::to_string(tdur / 1000 + 1);
     capabilities = tcap;
+
+    // the only audio track: codec, channels, audio description, language (may be empty)
+    char codec[32] = "";
+    char language[64] = "";
+    int channels = 0;
+    int description = 0;
+    auto audio = output->find("dash2ts audio:");
+    if (audio != std::string::npos &&
+        sscanf(output->substr(audio).c_str(), "dash2ts audio:%31[^:]:%d:%d:%63[^\n]", codec, &channels, &description, language) >= 3) {
+        json st;
+        st["codec_type"] = "audio";
+        st["codec_name"] = codec;
+        st["channels"] = channels;
+        st["tags"]["language"] = language;
+        st["disposition"]["visual_impaired"] = description;
+
+        bstreams = json::array();
+        bstreams.push_back(st);
+    }
 
     DEBUG("Duration: {}", (tdur / 1000));
     DEBUG("Time:     {}", ttime);

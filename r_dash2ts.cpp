@@ -150,6 +150,21 @@ int main(int argc, char *argv[]) {
     if (ret) {
         INFO("Open URL {}");
         if (probeOnly) {
+            // print the audio track the player selects, only this one is sent
+            int videoIndex = -1, audioIndex = -1;
+            if (handler->GetStreamIDs()) {
+                for (unsigned int i = 0; i < IDs.m_streamCount; ++i) {
+                    handler->GetStream(IDs.m_streamIds[i]);
+                }
+                handler->SelectStreams(&videoIndex, &audioIndex);
+
+                auto info = audioIndex < 0 ? nullptr : static_cast<INPUTSTREAM_INFO *>(handler->GetStream(IDs.m_streamIds[audioIndex]));
+                if (info != nullptr) {
+                    printf("dash2ts audio:%s:%u:%d:%s\n", info->m_codecName, info->m_Channels,
+                           (info->m_flags & INPUTSTREAM_FLAG_VISUAL_IMPAIRED) != 0 ? 1 : 0, info->m_language);
+                }
+            }
+
             // print result and exit
             printf("dash2ts result:%d:%d:%d:%ld:%ld:%d,\n", handler->GetTotalTime(0, true), handler->GetTime(), handler->GetCapabilities(), handler->PositionStream(), handler->LengthStream(), handler->IsRealTimeStream() ? 1 : 0);
             exit(EXIT_SUCCESS);
