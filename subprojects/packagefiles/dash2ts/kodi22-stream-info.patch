@@ -1,0 +1,22 @@
+--- a/src/addons/kodi-dev-kit/include/kodi/c-api/addon-instance/inputstream.h
++++ b/src/addons/kodi-dev-kit/include/kodi/c-api/addon-instance/inputstream.h
+@@ -22,7 +22,7 @@
+ #define INPUTSTREAM_VERSION_LEVEL 4
+ 
+ #define INPUTSTREAM_MAX_INFO_COUNT 8
+-#define INPUTSTREAM_MAX_STREAM_COUNT 256
++#define INPUTSTREAM_MAX_STREAM_COUNT 1024
+ #define INPUTSTREAM_MAX_STRING_NAME_SIZE 256
+ #define INPUTSTREAM_MAX_STRING_CODEC_SIZE 32
+ #define INPUTSTREAM_MAX_STRING_LANGUAGE_SIZE 64
+@@ -590,6 +590,10 @@
+ 
+     //! @brief content light static Metadata
+     struct INPUTSTREAM_CONTENTLIGHT_METADATA* m_contentLightMetadata;
++
++    //! @brief Dolby Vision config metadata. New in Kodi 22: the add-on always writes it,
++    //! without it the variables behind this struct are overwritten. Kodi 21 ignores it.
++    struct INPUTSTREAM_DVCC_METADATA* m_dvccMetadata;
+   };
+ 
+   struct INPUTSTREAM_TIMES
