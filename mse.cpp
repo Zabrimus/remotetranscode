@@ -1,4 +1,5 @@
 #include <algorithm>
+#include <atomic>
 #include <climits>
 #include <cstring>
 #include <cstdlib>
@@ -21,7 +22,14 @@ using json = nlohmann::json;
 #define MSE_MAX_WAIT_FIRST std::chrono::milliseconds(10000)
 
 #define PMT_PID 0x1000
-#define FIRST_PID 0x100
+
+// The streams of a kind have always the same PIDs, regardless of which SourceBuffer gets its
+// data first: the next video may use the player of VDR of the previous one.
+#define FIRST_VIDEO_PID 0x100
+#define FIRST_AUDIO_PID 0x110
+
+// VDR ignores a PMT with the version it already knows, so the next video needs another one
+static std::atomic<int> lastPmtVersion(0);
 
 namespace {
 
@@ -348,7 +356,8 @@ int MseRemuxer::streamFor(SourceBuffer &sb, bool video) {
     }
 
     Stream s;
-    s.pid = FIRST_PID + (int) streams.size();
+    s.pid = (video ? FIRST_VIDEO_PID : FIRST_AUDIO_PID) +
+            (int) std::count_if(streams.begin(), streams.end(), [video](const Stream &o) { return o.video == video; });
     s.video = video;
     s.needKey = video;
     streams.push_back(s);
@@ -1012,7 +1021,7 @@ void MseRemuxer::writeSection(int pid, int &cc, const std::vector<uint8_t> &sect
 
 void MseRemuxer::writePatPmt() {
     if (pmtChanged) {
-        pmtVersion = (pmtVersion + 1) & 0x1F;
+        pmtVersion = ++lastPmtVersion & 0x1F;
         pmtChanged = false;
     }
 
@@ -1086,7 +1095,7 @@ void MseRemuxer::writeSample(Stream &stream, const Sample &sample) {
     if (stream.video) {
         streamId = 0xE0;
     } else if (stream.codec == AAC) {
-        streamId = 0xC0 + ((stream.pid - FIRST_PID) & 0x1F);
+        streamId = 0xC0 + ((stream.pid - FIRST_AUDIO_PID) & 0x1F);
     } else {
         streamId = 0xBD;
     }
