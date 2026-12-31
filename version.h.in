@@ -1,0 +1,4 @@
+#pragma once
+
+// created by meson, see version.sh
+#define VERSION_TEXT "@PROJECT@ @VERSION@, @VCS_TAG@"

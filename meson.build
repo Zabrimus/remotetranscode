@@ -1,5 +1,5 @@
 project('remotetranscode', 'cpp', 'c',
-  version : '0.1',
+  version : '1.0',
   default_options : ['warning_level=1', 'c_std=c17', 'cpp_std=c++17'],
   meson_version: '>=0.63.0')
 
@@ -89,7 +89,16 @@ if get_option('debug_thrift')
     trans_compile_args += '-DDEBUG_THRIFTCLIENT'
 endif
 
-remotrans = executable('remotrans', 'main.cpp', 'logger.cpp', 'streamhandler.cpp', 'mse.cpp', 'download.cpp', 'transcodeconfig.cpp',
+# the version for the message at the start, checked at every build
+version_h = vcs_tag(command : [files('version.sh')],
+                    input : configure_file(input : 'version.h.in', output : 'version.h.vcs',
+                                           configuration : {'PROJECT' : meson.project_name(),
+                                                            'VERSION' : meson.project_version(),
+                                                            'VCS_TAG' : '@VCS_TAG@'}),
+                    output : 'version.h',
+                    fallback : 'unknown commit')
+
+remotrans = executable('remotrans', version_h, 'main.cpp', 'logger.cpp', 'streamhandler.cpp', 'mse.cpp', 'download.cpp', 'transcodeconfig.cpp',
                         'm3u8handler.cpp', 'livedash.cpp', 'thrift-services/src-client/BrowserClient.cpp', 'thrift-services/src-client/VdrClient.cpp',
                         'thrift-services/src-gen/CommonService.cpp', 'thrift-services/src-gen/common_types.cpp',
 	                    'thrift-services/src-gen/CefBrowser.cpp', 'thrift-services/src-gen/cefbrowser_types.cpp',

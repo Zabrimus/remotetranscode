@@ -17,6 +17,7 @@
 #include "main.h"
 #include "TransportBuffer.h"
 #include "logger.h"
+#include "version.h"
 #include "streamhandler.h"
 #include "transcodeconfig.h"
 #include "download.h"
@@ -450,6 +451,11 @@ int main(int argc, char* argv[]) {
         std::cerr << "Usage: " << argv[0] << " -c <config_file> -t <transcode_file> -m <movie_path>" << std::endl;
         return -1;
     }
+
+    // with every log level, which isn't known yet
+    logger.set_level(spdlog::level::info);
+    INFO("{}", VERSION_TEXT);
+    logger.set_level(spdlog::level::err);
 
     if (pipe(signalPipe) != 0) {
         ERROR("Unable to create the signal pipe: {}", strerror(errno));
